@@ -253,19 +253,74 @@ impl<'a> Context<'a> {
         self.intrinsics.as_ref().unwrap().contains_key(name)
     }
 
-    /// A helper function to add any necessary addToLibrary wrappings for Emscripten
+    /// A helper function to add any necessary addToLibrary wrappings for Emscripten.
+    ///
+    /// Emscripten's JS library system evaluates library files at compile time,
+    /// so all code must be inside `addToLibrary()` entries — free function
+    /// declarations and variable statements at file scope would execute during
+    /// emcc's JS compilation phase, where library symbols like `$heap` don't
+    /// exist yet.
+    ///
+    /// This method handles three cases:
+    /// 1. Raw JS already contains `addToLibrary` → pass through as-is
+    /// 2. Raw JS is a function declaration → inline as a function value in `addToLibrary`
+    /// 3. Raw JS is a variable declaration → convert to a string expression in `addToLibrary`
     fn export_to_emscripten(&mut self, js_name: &str, raw_js: &str) {
+        self.export_to_emscripten_with_deps(js_name, raw_js, &[]);
+    }
+
+    fn export_to_emscripten_with_deps(&mut self, js_name: &str, raw_js: &str, deps: &[&str]) {
         let content = raw_js.trim().to_string();
 
         if content.is_empty() {
             return;
         }
 
-        self.emscripten_library(&content);
-
-        if !content.contains("addToLibrary") {
-            self.emscripten_library(&format!("addToLibrary({{ '${js_name}': {js_name} }});"));
+        // Case 1: already contains addToLibrary — pass through as-is
+        if content.contains("addToLibrary") {
+            self.emscripten_library(&content);
+            return;
         }
+
+        // Build the deps array string if we have deps
+        let deps_entry = if deps.is_empty() {
+            String::new()
+        } else {
+            let formatted: Vec<String> = deps.iter().map(|d| format!("'${d}'")).collect();
+            format!("\n    ${js_name}__deps: [{}],", formatted.join(", "))
+        };
+
+        // Case 2: function declaration → inline as function value
+        // Match: function name(...) { ... }
+        let fn_prefix = format!("function {js_name}");
+        if content.starts_with(&fn_prefix) {
+            // Strip the "function name" prefix to get "(args) { body }"
+            let func_body = content[fn_prefix.len()..].trim();
+            self.emscripten_library(&format!(
+                "addToLibrary({{\n    ${js_name}: function{func_body},{deps_entry}\n}});"
+            ));
+            return;
+        }
+
+        // Case 3: variable declaration → convert to string expression
+        // Match: let name = expr; or var name = expr;
+        let let_prefix = format!("let {js_name} = ");
+        let var_prefix = format!("var {js_name} = ");
+        for prefix in [&let_prefix, &var_prefix] {
+            if content.starts_with(prefix.as_str()) {
+                // Extract the expression (strip prefix and trailing semicolon)
+                let expr = content[prefix.len()..].trim_end_matches(';').trim();
+                self.emscripten_library(&format!(
+                    "addToLibrary({{\n    ${js_name}: \"{expr}\",{deps_entry}\n}});"
+                ));
+                return;
+            }
+        }
+
+        // Fallback: emit as-is with addToLibrary wrapper
+        // This shouldn't normally happen, but handles unexpected patterns
+        self.emscripten_library(&content);
+        self.emscripten_library(&format!("addToLibrary({{ '${js_name}': {js_name} }});"));
     }
 
     fn intrinsic(
@@ -280,7 +335,15 @@ impl<'a> Context<'a> {
 
         if matches!(self.config.mode, OutputMode::Emscripten) {
             let actual_js_name: &str = js_name.unwrap_or(&name);
-            self.adapter_deps.insert(actual_js_name.to_string());
+
+            // Only add as a dependency if we actually emit code for it.
+            // Empty values (e.g. textEncoder on emscripten where the
+            // functionality is handled by $cachedTextEncoder instead)
+            // should not appear as deps since emcc would flag them as
+            // undefined symbols.
+            if !val.trim().is_empty() {
+                self.adapter_deps.insert(actual_js_name.to_string());
+            }
 
             self.export_to_emscripten(actual_js_name, &val);
 
@@ -714,6 +777,10 @@ impl<'a> Context<'a> {
         }
 
         imports.push_str("addToLibrary({\n");
+        // Declare `wasm` as a library variable so it can be assigned in initBindgen.
+        // In emscripten's modularized output, implicit global assignment is not allowed
+        // (strict mode), so we need an explicit declaration.
+        imports.push_str("$wasm: \"null\",\n");
         // Inject Global Dependencies
         for global_dep in self.emscripten_global_deps.iter() {
             if global_dep == "WASM_VECTOR_LEN" {
@@ -724,11 +791,25 @@ impl<'a> Context<'a> {
                 imports.push_str("$cachedTextDecoder: \"new TextDecoder()\",\n");
             } else if global_dep == "heap" {
                 imports.push_str(&format!(
-                    "$heap: \"new Array({INITIAL_HEAP_OFFSET}).fill(undefined)\",\n\"heap.push({})\",\n",
+                    "$heap: \"new Array({INITIAL_HEAP_OFFSET}).fill(undefined)\",\n$heap__postset: \"heap.push({}); heap_next = heap.length;\",\n",
                     INITIAL_HEAP_VALUES.join(", ")
                 ));
             } else if global_dep == "stack_pointer" {
                 imports.push_str(&format!("$stack_pointer : \"{INITIAL_HEAP_OFFSET}\",\n"));
+            } else if global_dep == "HEAP_DATA_VIEW" {
+                // Emscripten only provides HEAP_DATA_VIEW with SUPPORT_BIG_ENDIAN.
+                // We monkey-patch updateMemoryViews to create/refresh it whenever
+                // memory views are updated (after wasm instantiation and on memory growth).
+                imports.push_str(concat!(
+                    "$HEAP_DATA_VIEW: \"null\",\n",
+                    "$HEAP_DATA_VIEW__postset: \"",
+                    "var _origUpdateMemoryViews = updateMemoryViews; ",
+                    "updateMemoryViews = function() { ",
+                    "_origUpdateMemoryViews(); ",
+                    "HEAP_DATA_VIEW = new DataView(wasmMemory.buffer); ",
+                    "};",
+                    "\",\n"
+                ));
             }
         }
         imports.push_str("});\n\n");
@@ -1393,12 +1474,17 @@ if (require('worker_threads').isMainThread) {{
                 $initBindgen__postset: 'addOnInit(initBindgen);',
                 $initBindgen: () => {{
                     wasm = wasmExports;
+                    // Call emscripten's _initialize to run static constructors
+                    // (needed for --no-entry builds)
+                    if (wasmExports['_initialize']) {{
+                        wasmExports['_initialize']();
+                    }}
                     {start_logic}
                     {classes_and_exports}
                 }}
             }});
             
-            extraLibraryFuncs.push('$initBindgen', '$addOnInit', {formatted_deps});
+            extraLibraryFuncs.push('$initBindgen', '$addOnInit', '$wasm', {formatted_deps});
             "#,
             formatted_deps = formatted_deps.join(", ")
         )
@@ -1983,11 +2069,27 @@ if (require('worker_threads').isMainThread) {{
 
     fn expose_global_heap_next(&mut self) {
         self.expose_global_heap();
-        self.intrinsic(
-            "heap_next".into(),
-            None,
-            "\nlet heap_next = heap.length;\n".into(),
-        );
+        if matches!(self.config.mode, OutputMode::Emscripten) {
+            if self.intrinsics.as_ref().unwrap().contains_key("heap_next") {
+                return;
+            }
+            self.adapter_deps.insert("heap_next".to_string());
+            self.export_to_emscripten_with_deps(
+                "heap_next",
+                "\nlet heap_next = heap.length;\n",
+                &["heap"],
+            );
+            self.intrinsics
+                .as_mut()
+                .unwrap()
+                .insert("heap_next".into(), "".into());
+        } else {
+            self.intrinsic(
+                "heap_next".into(),
+                None,
+                "\nlet heap_next = heap.length;\n".into(),
+            );
+        }
     }
 
     fn expose_get_object(&mut self) {
@@ -2151,11 +2253,13 @@ if (require('worker_threads').isMainThread) {{
 
 
         if is_emscripten {
+            // Inline the function as a value inside addToLibrary instead of
+            // a free declaration, so it doesn't execute at emcc compile time.
+            let func_body = func_decl.trim().strip_prefix(&format!("function {ret}")).unwrap();
             format!(
-                "{func_decl}
-                addToLibrary({{
-                    '{ret}': {ret},
-                    '{ret}__deps': ['$cachedTextEncoder', '$WASM_VECTOR_LEN']
+                "addToLibrary({{
+                    '${ret}': function{func_body},
+                    '${ret}__deps': ['$cachedTextEncoder', '$WASM_VECTOR_LEN']
                 }});\n"
             ).into()
         } else {
@@ -2767,7 +2871,14 @@ if (require('worker_threads').isMainThread) {{
                 "Uint32Array" => "HEAPU32",
                 "Float32Array" => "HEAPF32",
                 "Float64Array" => "HEAPF64",
-                "DataView" => "HEAP_DATA_VIEW",
+                // Note: emscripten only provides HEAP_DATA_VIEW when
+                // SUPPORT_BIG_ENDIAN is enabled. Use a DataView wrapper
+                // that creates a new view on the wasm memory buffer.
+                "DataView" => {
+                    self.emscripten_global_deps
+                        .insert("HEAP_DATA_VIEW".to_string());
+                    "HEAP_DATA_VIEW"
+                }
                 _ => "HEAPU8",
             };
             let view = self.memview_memory(emscripten_heap, memory);
@@ -3164,13 +3275,21 @@ if (require('worker_threads').isMainThread) {{
             );
 
             if matches!(self.config.mode, OutputMode::Emscripten) {
-                js.push_str(
-                    r"
-                addToLibrary({
-                    $makeMutClosure: makeMutClosure,
+                // Rewrite as a self-contained addToLibrary entry with the function
+                // inlined as a value, so there are no free declarations at file scope.
+                let func_body = js.trim().strip_prefix("function makeMutClosure").unwrap();
+                return self.intrinsic(
+                    "make_mut_closure".into(),
+                    "makeMutClosure".into(),
+                    format!(
+                        r#"
+                addToLibrary({{
+                    $makeMutClosure: function{func_body},
                     $makeMutClosure__deps: ['$CLOSURE_DTORS']
-                });
-                ",
+                }});
+                "#
+                    )
+                    .into(),
                 );
             };
 
@@ -3233,13 +3352,21 @@ if (require('worker_threads').isMainThread) {{
             );
 
             if matches!(self.config.mode, OutputMode::Emscripten) {
-                js.push_str(
-                    "
-                addToLibrary({
-                    $makeClosure: makeClosure,
-                    $makeClosure_deps: ['$CLOSURE_DTORS']
-                });\n
-                ",
+                // Rewrite as a self-contained addToLibrary entry with the function
+                // inlined as a value, so there are no free declarations at file scope.
+                let func_body = js.trim().strip_prefix("function makeClosure").unwrap();
+                return self.intrinsic(
+                    "make_closure".into(),
+                    "makeMutClosure".into(),
+                    format!(
+                        r#"
+                addToLibrary({{
+                    $makeClosure: function{func_body},
+                    $makeClosure__deps: ['$CLOSURE_DTORS']
+                }});
+                "#
+                    )
+                    .into(),
                 );
             };
 
@@ -3658,7 +3785,49 @@ if (require('worker_threads').isMainThread) {{
                 AdapterKind::Import { .. } => continue,
                 AdapterKind::Local { instructions } => instructions,
             };
-            self.generate_adapter(id, adapter, instrs, kind)?;
+            // Capture import_id before kind is moved into generate_adapter.
+            let maybe_import_id = match &kind {
+                ContextAdapterKind::Import(import_id) => Some(*import_id),
+                _ => None,
+            };
+            if let Err(e) = self.generate_adapter(id, adapter, instrs, kind) {
+                if self.config.mode.emscripten() {
+                    log::warn!(
+                        "skipping adapter {:?}: {} \
+                         (this may happen for unused web-sys bindings on emscripten)",
+                        id,
+                        e
+                    );
+                    // Generate a no-op stub for skipped imports so emcc
+                    // doesn't insert an abort() trap at runtime.
+                    if let Some(import_id) = maybe_import_id {
+                        let import = self.module.imports.get(import_id);
+                        let import_name = import.name.clone();
+                        let nparams = match import.kind {
+                            walrus::ImportKind::Function(fid) => {
+                                let ty = self.module.funcs.get(fid).ty();
+                                self.module.types.get(ty).params().len()
+                            }
+                            _ => 0,
+                        };
+                        let params: Vec<String> = (0..nparams).map(|i| format!("arg{i}")).collect();
+                        let params_str = params.join(", ");
+                        log::warn!(
+                            "generating no-op stub for import `{import_name}` \
+                             ({nparams} params)"
+                        );
+                        let stub = format!(
+                            "addToLibrary({{\n    \
+                             {import_name}: function({params_str}) {{\n        \
+                             console.warn('wasm-bindgen stub: {import_name} called but binding failed to generate');\n    \
+                             }},\n}});\n"
+                        );
+                        self.emscripten_library(&stub);
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
         }
 
         // Ensure all imports for reexports are defined
@@ -4524,7 +4693,14 @@ function __wbg_handle_catch(e) {{
             AuxImport::StructuralSetter(field) => {
                 assert!(kind == AdapterJsImportKind::Normal);
                 assert!(!variadic);
-                assert_eq!(args.len(), 2);
+                if args.len() != 2 {
+                    bail!(
+                        "StructuralSetter for field '{}' expected 2 args, got {} \
+                         (likely a descriptor decode issue on emscripten)",
+                        field,
+                        args.len()
+                    );
+                }
                 Ok(format!(
                     "{}{} = {}",
                     args[0],

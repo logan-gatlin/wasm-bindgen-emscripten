@@ -60,11 +60,35 @@ impl WasmBindgenDescriptorsSection {
                 walrus::ExportItem::Function(id) => id,
                 _ => panic!("{} export not a function", export.name),
             };
-            // Interpret descriptor with 0 args (export descriptors shouldn't take any).
-            let d = interpreter.interpret_descriptor(id, module);
             let name = &export.name[prefix.len()..];
-            let descriptor = Descriptor::decode(d);
-            self.descriptors.insert(name.to_string(), descriptor);
+            // Interpret descriptor with 0 args (export descriptors shouldn't take any).
+            // Use catch_unwind to handle emscripten side-module describe functions
+            // that may use instructions the interpreter doesn't support.
+            //
+            // Temporarily install a silent panic hook so the default hook
+            // doesn't print "thread 'main' panicked …" to stderr for
+            // expected failures — those are noisy and confuse users.
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let d = interpreter.interpret_descriptor(id, module);
+                Descriptor::decode(d)
+            }));
+            std::panic::set_hook(prev_hook);
+            match result {
+                Ok(descriptor) => {
+                    self.descriptors.insert(name.to_string(), descriptor);
+                }
+                Err(_) => {
+                    log::warn!(
+                        "failed to interpret descriptor for `{name}`, skipping \
+                         (this is expected for some emscripten side-module exports)"
+                    );
+                    // Reset interpreter state so subsequent descriptors start
+                    // cleanly — a panic leaves sp/scratch/descriptor corrupted.
+                    interpreter.reset_after_panic();
+                }
+            }
             to_remove.push(export.id());
         }
 

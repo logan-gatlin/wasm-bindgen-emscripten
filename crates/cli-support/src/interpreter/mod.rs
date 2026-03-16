@@ -185,6 +185,19 @@ impl Interpreter {
         self.skip_interpret
     }
 
+    /// Reset interpreter state after a panic during `interpret_descriptor`.
+    ///
+    /// When `catch_unwind` catches a panic mid-interpretation, the stack
+    /// pointer, scratch buffer, and descriptor buffer are left in an
+    /// inconsistent state.  Calling this method restores the invariants so
+    /// that subsequent calls to `interpret_descriptor` start cleanly.
+    pub fn reset_after_panic(&mut self) {
+        self.sp = self.mem.len() as i32;
+        self.scratch.clear();
+        self.descriptor.clear();
+        self.stopped = false;
+    }
+
     fn call(&mut self, id: FunctionId, module: &Module, args: &[i32]) {
         let func = module.funcs.get(id);
         log::trace!("starting a call of {id:?} {:?}", func.name);
