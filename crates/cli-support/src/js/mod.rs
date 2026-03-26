@@ -79,6 +79,10 @@ pub struct Context<'a> {
     /// require the type or requires only the type.
     used_string_enums: HashSet<String>,
 
+    /// Class identifiers referenced from wasm import functions that need to be
+    /// accessible at emscripten module scope (outside `$initBindgen`).
+    emscripten_hoisted_classes: BTreeSet<String>,
+
     exported_classes: BTreeMap<String, ExportedClass>,
 
     /// Public module exports
@@ -225,6 +229,7 @@ impl<'a> Context<'a> {
             js_imports: Default::default(),
             defined_identifiers: Default::default(),
             wasm_import_definitions: Default::default(),
+            emscripten_hoisted_classes: Default::default(),
             typescript_refs: Default::default(),
             used_string_enums: Default::default(),
             exported_classes: Default::default(),
@@ -1400,8 +1405,19 @@ if (require('worker_threads').isMainThread) {{
             ""
         };
 
+        // Declare module-scope library variables for classes that are
+        // referenced from wasm import functions. These are initialized to
+        // null and assigned inside $initBindgen when the class is defined.
+        let mut class_lib_vars = String::new();
+        let mut class_extra_funcs = String::new();
+        for cls in &self.emscripten_hoisted_classes {
+            class_lib_vars.push_str(&format!("addToLibrary({{ '${cls}': 'null' }});\n"));
+            class_extra_funcs.push_str(&format!(", '${cls}'"));
+        }
+
         format!(
             r#"
+            {class_lib_vars}
             addToLibrary({{
                 $initBindgen__deps: ['$addOnInit'],
                 $initBindgen__postset: 'addOnInit(initBindgen);',
@@ -1417,7 +1433,7 @@ if (require('worker_threads').isMainThread) {{
                 }}
             }});
             
-            extraLibraryFuncs.push('$initBindgen', '$addOnInit', '$wasm', {formatted_deps});
+            extraLibraryFuncs.push('$initBindgen', '$addOnInit', '$wasm', {formatted_deps}{class_extra_funcs});
             "#,
             formatted_deps = formatted_deps.join(", ")
         )
@@ -1529,8 +1545,18 @@ if (require('worker_threads').isMainThread) {{
         let js_name = class.js_name.as_deref().unwrap_or(name);
         // Use qualified_name for wasm symbol references, falling back to js_name
         let qualified = class.qualified_name.as_deref().unwrap_or(js_name);
-        let mut dst = format!("class {identifier} {{\n");
-        let mut ts_dst = dst.clone();
+        // In emscripten mode, classes that are referenced from wasm import
+        // functions must be accessible at module scope. We use a class
+        // expression assigned to the (already-declared) module-scope variable
+        // instead of a class declaration, which would create a local binding
+        // that shadows the module-scope one.
+        let needs_hoist = self.emscripten_hoisted_classes.contains(identifier);
+        let mut dst = if needs_hoist {
+            format!("{identifier} = class {{\n")
+        } else {
+            format!("class {identifier} {{\n")
+        };
+        let mut ts_dst = format!("class {identifier} {{\n");
 
         if !class.has_constructor {
             // declare the constructor as private to prevent direct instantiation
@@ -2556,6 +2582,8 @@ if (require('worker_threads').isMainThread) {{
 
     fn expose_get_array_js_value_from_wasm(&mut self, memory: MemoryId) -> MemView {
         let mem: MemView = self.expose_dataview_memory(memory);
+        let is_emscripten = matches!(self.config.mode, OutputMode::Emscripten);
+        let mem_access = mem.access(is_emscripten);
         let ret = MemView {
             name: "getArrayJsValueFromWasm".into(),
             num: mem.num,
@@ -2569,7 +2597,7 @@ if (require('worker_threads').isMainThread) {{
                         "
                         function {ret}(ptr, len) {{
                             ptr = ptr >>> 0;
-                            const mem = {mem}();
+                            const mem = {mem_access};
                             const result = [];
                             for (let i = ptr; i < ptr + 4 * len; i += 4) {{
                                 result.push(wasm.{table}.get(mem.getUint32(i, true)));
@@ -2589,7 +2617,7 @@ if (require('worker_threads').isMainThread) {{
                         "
                         function {ret}(ptr, len) {{
                             ptr = ptr >>> 0;
-                            const mem = {mem}();
+                            const mem = {mem_access};
                             const result = [];
                             for (let i = ptr; i < ptr + 4 * len; i += 4) {{
                                 result.push(takeObject(mem.getUint32(i, true)));
@@ -2609,6 +2637,8 @@ if (require('worker_threads').isMainThread) {{
     /// Uses `getObject` instead of `takeObject` and doesn't drop the heap entries.
     fn expose_get_array_js_value_view_from_wasm(&mut self, memory: MemoryId) -> MemView {
         let mem = self.expose_dataview_memory(memory);
+        let is_emscripten = matches!(self.config.mode, OutputMode::Emscripten);
+        let mem_access = mem.access(is_emscripten);
         let ret = MemView {
             name: "getArrayJsValueViewFromWasm".into(),
             num: mem.num,
@@ -2621,7 +2651,7 @@ if (require('worker_threads').isMainThread) {{
                         "
                         function {ret}(ptr, len) {{
                             ptr = ptr >>> 0;
-                            const mem = {mem}();
+                            const mem = {mem_access};
                             const result = [];
                             for (let i = ptr; i < ptr + 4 * len; i += 4) {{
                                 result.push(wasm.{table}.get(mem.getUint32(i, true)));
@@ -2640,7 +2670,7 @@ if (require('worker_threads').isMainThread) {{
                         "
                         function {ret}(ptr, len) {{
                             ptr = ptr >>> 0;
-                            const mem = {mem}();
+                            const mem = {mem_access};
                             const result = [];
                             for (let i = ptr; i < ptr + 4 * len; i += 4) {{
                                 result.push(getObject(mem.getUint32(i, true)));
@@ -3469,13 +3499,21 @@ if (require('worker_threads').isMainThread) {{
     fn require_class_wrap(&mut self, name: &str) -> String {
         let cls = self.require_class(name);
         cls.wrap_needed = true;
-        cls.identifier.clone()
+        let id = cls.identifier.clone();
+        if matches!(self.config.mode, OutputMode::Emscripten) {
+            self.emscripten_hoisted_classes.insert(id.clone());
+        }
+        id
     }
 
     fn require_class_unwrap(&mut self, name: &str) -> String {
         let cls = self.require_class(name);
         cls.unwrap_needed = true;
-        cls.identifier.clone()
+        let id = cls.identifier.clone();
+        if matches!(self.config.mode, OutputMode::Emscripten) {
+            self.emscripten_hoisted_classes.insert(id.clone());
+        }
+        id
     }
 
     fn add_module_import(&mut self, module: String, name: &str, actual: &str) {
@@ -5145,11 +5183,23 @@ function __wbg_handle_catch(e) {{
 
         if self.used_string_enums.contains(&string_enum.name) {
             // only generate the internal string enum array if it's actually used
-            self.global(&format!(
-                "\nconst __wbindgen_enum_{name} = [{values}];\n",
-                name = string_enum.name,
-                values = variants.join(", ")
-            ));
+            if matches!(self.config.mode, OutputMode::Emscripten) {
+                // In emscripten mode, emit as a module-scope library variable
+                // so wasm import functions can access it (they run outside
+                // $initBindgen's scope).
+                let name = &string_enum.name;
+                let values = variants.join(", ");
+                self.emscripten_library(&format!(
+                    "addToLibrary({{ $__wbindgen_enum_{name}: '[{values}]' }});\n\
+                     extraLibraryFuncs.push('$__wbindgen_enum_{name}');\n"
+                ));
+            } else {
+                self.global(&format!(
+                    "\nconst __wbindgen_enum_{name} = [{values}];\n",
+                    name = string_enum.name,
+                    values = variants.join(", ")
+                ));
+            }
         }
 
         Ok(())
